@@ -178,8 +178,9 @@ impl Logitech {
             let feat_info = request(&hid, dev, sw, 0, 0, &FEATURE_DEVICE_INFO.to_be_bytes()).map(|r| r[4]).unwrap_or(0);
             // Different features always have different indexes; equal ones mean mixed-up answers.
             let distinct = |a: u8, b: u8| a == 0 || b == 0 || a != b;
-            if !(distinct(r[4], feat_keys) && distinct(r[4], feat_battery) && distinct(feat_keys, feat_battery)) {
-                crate::log(&format!("logitech: inconsistent feature indexes {} {} {}", r[4], feat_keys, feat_battery));
+            let idx = [r[4], feat_keys, feat_battery, feat_onboard];
+            if !(0..idx.len()).all(|i| (i + 1..idx.len()).all(|j| distinct(idx[i], idx[j]))) {
+                crate::log(&format!("logitech: inconsistent feature indexes {} {} {} {}", r[4], feat_keys, feat_battery, feat_onboard));
                 return Err(false);
             }
             // 0x0003 getDeviceInfo: entity count, then the 4-byte unit id (serial).
