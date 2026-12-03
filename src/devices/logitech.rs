@@ -19,6 +19,7 @@ pub const SW_ID_EDITOR: u8 = 0x0B;
 pub const SW_ID_POLL: u8 = 0x0C;
 const FEATURE_RGB_EFFECTS: u16 = 0x8071;
 const FEATURE_PER_KEY: u16 = 0x8081;
+const FEATURE_ONBOARD: u16 = 0x8100;
 const FEATURE_BATTERY_VOLTAGE: u16 = 0x1001;
 const FEATURE_DEVICE_INFO: u16 = 0x0003;
 
@@ -79,6 +80,8 @@ pub struct Logitech {
     feat: u8,
     feat_keys: u8,
     feat_battery: u8,
+    /// 0x8100 onboard profiles; 0 when not looked up (`probe_all`) or absent.
+    feat_onboard: u8,
     /// Effect IDs supported by each zone, indexed by effect index (empty when found by `probe_all`).
     pub zones: Vec<Vec<u16>>,
     /// Unique id of this keyboard ("logitech-<unit id>").
@@ -171,11 +174,13 @@ impl Logitech {
                 continue;
             }
             let feat_battery = request(&hid, dev, sw, 0, 0, &FEATURE_BATTERY_VOLTAGE.to_be_bytes()).map(|r| r[4]).unwrap_or(0);
+            let feat_onboard = if zones { request(&hid, dev, sw, 0, 0, &FEATURE_ONBOARD.to_be_bytes()).map(|r| r[4]).unwrap_or(0) } else { 0 };
             let feat_info = request(&hid, dev, sw, 0, 0, &FEATURE_DEVICE_INFO.to_be_bytes()).map(|r| r[4]).unwrap_or(0);
             // Different features always have different indexes; equal ones mean mixed-up answers.
             let distinct = |a: u8, b: u8| a == 0 || b == 0 || a != b;
-            if !(distinct(r[4], feat_keys) && distinct(r[4], feat_battery) && distinct(feat_keys, feat_battery)) {
-                crate::log(&format!("logitech: inconsistent feature indexes {} {} {}", r[4], feat_keys, feat_battery));
+            let idx = [r[4], feat_keys, feat_battery, feat_onboard];
+            if !(0..idx.len()).all(|i| (i + 1..idx.len()).all(|j| distinct(idx[i], idx[j]))) {
+                crate::log(&format!("logitech: inconsistent feature indexes {} {} {} {}", r[4], feat_keys, feat_battery, feat_onboard));
                 return Err(false);
             }
             // 0x0003 getDeviceInfo: entity count, then the 4-byte unit id (serial).
@@ -184,7 +189,7 @@ impl Logitech {
                 f => request(&hid, dev, sw, f, 0, &[]).ok().map(|r| format!("{:02X}{:02X}{:02X}{:02X}", r[5], r[6], r[7], r[8])),
             };
             let id = format!("logitech-{}", unit.unwrap_or_else(|| super::path_hash(&info.path)));
-            let mut kb = Logitech { hid, path: info.path.clone(), dev, sw, feat: r[4], feat_keys, feat_battery, zones: Vec::new(), id };
+            let mut kb = Logitech { hid, path: info.path.clone(), dev, sw, feat: r[4], feat_keys, feat_battery, feat_onboard, zones: Vec::new(), id };
             if !zones || (kb.read_zones().is_ok() && !kb.zones.is_empty()) {
                 return Ok(kb);
             }
@@ -197,12 +202,31 @@ impl Logitech {
         request(&self.hid, self.dev, self.sw, self.feat, func, args)
     }
 
+    /// In onboard-profile mode (0x8100 mode 1) the keyboard acknowledges lighting commands but
+    /// ignores them: switch to host mode (2). Errors are logged; the lighting write goes on.
+    fn host_mode(&self) {
+        if self.feat_onboard == 0 {
+            return;
+        }
+        match request(&self.hid, self.dev, self.sw, self.feat_onboard, 2, &[]) {
+            Ok(r) if r[4] == 1 => {
+                crate::log(&format!("{}: onboard mode, switching to host mode", self.id));
+                if let Err(e) = request(&self.hid, self.dev, self.sw, self.feat_onboard, 1, &[0x02]) {
+                    crate::log(&format!("{}: host mode: {e}", self.id));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => crate::log(&format!("{}: onboard mode: {e}", self.id)),
+        }
+    }
+
     /// Sends any firmware effect to a zone with raw parameter bytes, for trying out effects
     /// and parameter layouts on the hardware (`--logitech-effect-test`). A steady color goes
     /// first, as in `apply`, since going from one animation straight to another hangs the G915.
     pub fn raw_effect(&self, zone: usize, effect: u16, params: &[u8; 10]) -> Result<(), String> {
         let ids = self.zones.get(zone).ok_or(format!("no zone {zone}"))?;
         let idx = ids.iter().position(|&e| e == effect).ok_or(format!("zone {zone} has no effect {effect:#06X}"))?;
+        self.host_mode();
         self.req(5, &[0x01, 0x01])?;
         self.static_first(zone, ids, Rgb(params[0], params[1], params[2]))?;
         self.set_zone_effect(zone, idx, params)
@@ -259,6 +283,7 @@ impl Logitech {
         // The G915 sometimes stops taking effects until it is switched off and on; the
         // sequence of commands before that shows in the log.
         crate::log(&format!("{}: per-key colors, {} keys, brightness {brightness}", self.id, keys.len()));
+        self.host_mode();
         self.req(5, &[0x01, 0x01])?;
         // Firmware effects must be disabled, otherwise they paint over the keys.
         for (zone, ids) in self.zones.iter().enumerate() {
@@ -316,6 +341,7 @@ impl Device for Logitech {
             return Logitech::apply_keys(self, &keys, brightness);
         }
         // Take lighting control from the onboard mode.
+        self.host_mode();
         self.req(5, &[0x01, 0x01])?;
         let scaled = color.scaled(brightness);
         let Rgb(r, g, b) = scaled;
