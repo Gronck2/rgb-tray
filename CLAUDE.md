@@ -128,6 +128,7 @@ Never change the id scheme of an existing model: settings are keyed by it.
 - The ASUS keyboard resets to white on wake. Lighting is reapplied at +0.5 s, +3 s and +10 s.
   ASUS LampArray has 8 lamps: 4 keyboard zones and 4 body lamps.
 - G915 in onboard-profile mode (0x8100 mode 1) acknowledges but ignores software lighting; the app sets host mode (2) before each apply (2026-12-03).
+  Accepted cost: in host mode the onboard G-key macros of a full-size G915 don't fire (the TKL has no G-keys).
 - App-drawn breathing has an 8% floor. 30 fps, or breathing down to 0, looked choppy.
 - Naga zones: logo 0x04, side 0x05. There is no per-button lighting.
 - Tuya bulbs (checked on a LINUS A60): protocol 3.3 only. A bulb takes one LAN client at a time: while Smart Life is open
