@@ -18,6 +18,7 @@ mod sysbat;
 mod traymenu;
 mod ui;
 mod update;
+mod xiaomi;
 
 use std::io::Write as _;
 use std::mem::{size_of, zeroed};
@@ -624,8 +625,10 @@ fn check_batteries() {
     // A stale level of an unreachable device isn't news.
     let mut levels: Vec<(String, Option<String>, devices::Battery)> =
         status.into_iter().filter(|(k, _)| !no_link.contains(k)).map(|(k, b)| (k, None, b)).collect();
-    // Only connected ones are listed, and Windows gives no charging state for them.
-    levels.extend(sysbat::listed().into_iter().map(|d| (d.id, Some(d.name), devices::Battery { percent: d.percent, charging: false })));
+    // An asleep one has only its last known level.
+    levels.extend(
+        sysbat::listed().into_iter().filter(|d| !d.asleep).map(|d| (d.id, Some(d.name), devices::Battery { percent: d.percent, charging: d.charging })),
+    );
     let mut warned = BATTERY_WARNED.lock().unwrap();
     for (id, system_name, b) in levels {
         let pos = warned.iter().position(|(k, _, _)| *k == id).unwrap_or_else(|| {
@@ -1437,6 +1440,15 @@ fn cycle_overlay_style() {
     overlay::refresh();
 }
 
+/// Switches Xiaomi buds in their case between shown inside the case's row and left out (tray item and panel switch).
+fn toggle_buds_in_case() {
+    let mut cfg = config();
+    cfg.overlay_buds_in_case = !cfg.overlay_buds_in_case;
+    cfg.save();
+    drop(cfg);
+    sysbat::refresh_and_notify();
+}
+
 /// Switches the Bluetooth devices Windows reports a level for on the overlay (and their low-battery alert).
 fn toggle_overlay_system() {
     let mut cfg = config();
@@ -1963,6 +1975,7 @@ fn main() {
         apply_all();
         devices::logitech::spawn_watcher(|| post(WM_REAPPLY_SOON));
         spawn_battery_poller();
+        sysbat::load_levels();
         // Posts WM_BATTERY even with no system devices: the plate left on waits for this first read.
         sysbat::refresh_and_notify();
         // Not shown yet: before the first levels the plate would say there are no devices.

@@ -444,6 +444,10 @@ pub struct Config {
     /// Bluetooth devices Windows reports a level for are listed on the overlay and raise the low-battery alert; a garbled value reads as on.
     #[serde(deserialize_with = "lenient_bool_true", skip_serializing_if = "is_true")]
     pub overlay_system: bool,
+    /// A Xiaomi bud charging in the open case is shown inside the case's row; off: in a row of its own. A part out of
+    /// reach (the case shut) has no row either way. A garbled value reads as on.
+    #[serde(deserialize_with = "lenient_bool_true", skip_serializing_if = "is_true")]
+    pub overlay_buds_in_case: bool,
     /// The user left the battery overlay on: it is shown again at the next start. Only the hotkey and the tray item change it.
     #[serde(deserialize_with = "lenient_bool_false", skip_serializing_if = "is_false")]
     pub overlay_shown: bool,
@@ -478,6 +482,7 @@ impl Default for Config {
             overlay_style: OverlayStyle::Full,
             overlay_pos: None,
             overlay_system: true,
+            overlay_buds_in_case: true,
             overlay_shown: false,
             presets: Vec::new(),
             ignored_apps: Vec::new(),
@@ -495,13 +500,13 @@ fn is_normal_speed(s: &u8) -> bool {
     *s == NORMAL_SPEED
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// Writes through a temporary file and a rename, so a crash or power loss in the middle
 /// leaves the old file, never a cut one.
-fn write_atomically(path: &std::path::Path, text: &str) {
+pub(crate) fn write_atomically(path: &std::path::Path, text: &str) {
     use std::io::Write;
     let tmp = path.with_extension("toml.tmp");
     // On the disk before the rename: otherwise power loss can leave an empty file in its place.

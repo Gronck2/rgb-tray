@@ -466,7 +466,7 @@ enum Other {
     Device(crate::sysbat::SysDevice),
     /// A keyboard (the app's own drivers cover it) or a device without a battery feature: asked no more while plugged in.
     NotOurs,
-    /// A battery device whose level can't be read now (a headset off behind its dongle): left out this pass, asked again.
+    /// A battery device whose level can't be read now (a headset off behind its dongle): its last level is shown, asked again.
     NoLevel,
 }
 
@@ -508,21 +508,34 @@ fn other_battery(hid: &Hid, info: &hid::HidInfo, dev: u8, headset: bool, sw: u8)
     // The name is nice to have: a failed read doesn't drop the level.
     let name = name_feat.and_then(|f| name_of(hid, dev, sw, f)).unwrap_or_else(|| if headset { "Logitech headset".into() } else { "Logitech device".into() });
     Ok(Other::Device(crate::sysbat::SysDevice {
-        id: format!("system-{}{dev:02X}", super::path_hash(&info.path)),
+        id: other_id(&info.path, dev),
         name,
         class: class_of(kind, headset),
         percent,
+        asleep: false,
+        charging: false,
+        inside: Vec::new(),
+        tag: String::new(),
     }))
 }
 
-/// How long a device that stopped answering keeps its last level while its receiver or dongle is still plugged in:
-/// a mouse asleep in the middle of a session shouldn't drop out of the overlay.
-const OTHERS_HOLD: Duration = Duration::from_secs(10 * 60);
+fn other_id(path: &[u16], dev: u8) -> String {
+    format!("system-{}{dev:02X}", super::path_hash(path))
+}
 
-/// The last level read from a device: (collection path, device index, the device, when it was read).
-type LastRead = (Vec<u16>, u8, crate::sysbat::SysDevice, std::time::Instant);
-/// The last levels read, to show while a device doesn't answer.
-static OTHERS_LAST: Mutex<Vec<LastRead>> = Mutex::new(Vec::new());
+/// The last levels read, to show while a device doesn't answer (`LastLevel::held`); those of an unplugged receiver or
+/// dongle stay here unseen.
+static OTHERS_LAST: Mutex<Vec<crate::sysbat::LastLevel>> = Mutex::new(Vec::new());
+
+/// The levels of the last run (`sysbat::load_levels`).
+pub fn set_last_levels(levels: Vec<crate::sysbat::LastLevel>) {
+    *OTHERS_LAST.lock().unwrap() = levels;
+}
+
+/// What to keep for the next run.
+pub fn last_levels() -> Vec<crate::sysbat::LastLevel> {
+    OTHERS_LAST.lock().unwrap().clone()
+}
 
 /// Receivers other than LIGHTSPEED (Unifying, Bolt, Nano): not read (a receiver answers a cabled-device request with a
 /// HID++ 1.0 error, 2 x 500 ms lost). Mice and headsets on them are not covered.
@@ -543,15 +556,17 @@ fn without_fresh(fresh: &[crate::sysbat::SysDevice], held: Vec<crate::sysbat::Sy
 /// Batteries of Logitech HID++ devices the app doesn't light: mice on a LIGHTSPEED receiver or cable, headsets. Only feature
 /// lookups and battery and name reads; for the system devices of the overlay (`sysbat`), read on its worker thread.
 /// Nothing is sent to a slot the app's own keyboard search found a keyboard in. `sw` = the software id of the caller.
-/// A device that doesn't answer keeps its last level for `OTHERS_HOLD`; one whose collection is gone drops out.
-pub fn other_batteries(sw: u8) -> Vec<crate::sysbat::SysDevice> {
+/// A device that doesn't answer keeps its last level, asleep after a while (`LastLevel::held`); one whose collection is gone
+/// is not listed. Without `ask` nothing is sent and every device counts as not answering.
+pub fn other_batteries(sw: u8, ask: bool) -> Vec<crate::sysbat::SysDevice> {
     let (mut fresh, mut held) = (Vec::new(), Vec::new());
     let infos: Vec<hid::HidInfo> = hid::enumerate(VID)
         .into_iter()
         .filter(|i| (matches!((i.usage_page, i.usage), (0xFF00, 0x0002)) || (i.usage_page, i.usage) == HEADSET_PAGE) && !OTHER_RECEIVER_PIDS.contains(&i.pid))
         .collect();
     let mut last = OTHERS_LAST.lock().unwrap();
-    last.retain(|(path, ..)| infos.iter().any(|i| i.path == *path));
+    let now = crate::config::now();
+    last.retain(|l| l.held(now).is_some());
     OTHERS_SKIP.lock().unwrap().retain(|(path, _)| infos.iter().any(|i| i.path == *path));
     for info in &infos {
         let headset = (info.usage_page, info.usage) == HEADSET_PAGE;
@@ -562,36 +577,40 @@ pub fn other_batteries(sw: u8) -> Vec<crate::sysbat::SysDevice> {
             if DRIVEN.lock().unwrap().contains(&pair) || OTHERS_SKIP.lock().unwrap().contains(&pair) {
                 continue;
             }
+            let id = other_id(&info.path, dev);
+            let at = last.iter().position(|l| l.id == id);
+            if !ask {
+                held.extend(at.and_then(|i| last[i].held(now)));
+                continue;
+            }
             let hid = hid.get_or_insert_with(|| Hid::open(&info.path, true, true));
             let read = hid.as_ref().ok_or_else(|| "cannot open".to_string()).and_then(|h| other_battery(h, info, dev, headset, sw));
-            let at = last.iter().position(|(p, d, ..)| *p == info.path && *d == dev);
-            if matches!(read, Ok(Other::NotOurs)) {
-                OTHERS_SKIP.lock().unwrap().push(pair);
-            }
-            let read = read.map(|o| match o {
-                Other::Device(d) => Some(d),
-                _ => None,
-            });
-            match (read, at) {
-                (Ok(Some(d)), at) => {
-                    let entry = (info.path.clone(), dev, d.clone(), std::time::Instant::now());
+            let error = match read {
+                Ok(Other::Device(d)) => {
+                    let entry = crate::sysbat::LastLevel { id, name: d.name.clone(), class: d.class, percent: d.percent, read: now, silent: false };
                     match at {
                         Some(i) => last[i] = entry,
                         None => last.push(entry),
                     }
                     fresh.push(d);
+                    continue;
                 }
-                (Err(e), Some(i)) if last[i].3.elapsed() < OTHERS_HOLD => {
-                    crate::log(&format!("battery of {}: {e}; showing the last level", last[i].2.name));
-                    held.push(last[i].2.clone());
+                Ok(Other::NotOurs) => {
+                    OTHERS_SKIP.lock().unwrap().push(pair);
+                    if let Some(i) = at {
+                        last.remove(i);
+                    }
+                    continue;
                 }
-                // Not a device of ours any more, no level now, or silent for too long.
-                (_, Some(i)) => {
-                    last.remove(i);
-                }
-                // Nothing in this slot that was ever read (an empty receiver slot doesn't answer either).
-                (_, None) => {}
+                Ok(Other::NoLevel) => "no level now".to_string(),
+                Err(e) => e,
+            };
+            // Nothing in this slot that was ever read: an empty receiver slot doesn't answer either.
+            let Some(i) = at else { continue };
+            if !std::mem::replace(&mut last[i].silent, true) {
+                crate::log(&format!("battery of {}: {error}; showing the last level", last[i].name));
             }
+            held.extend(last[i].held(now));
         }
     }
     let held = without_fresh(&fresh, held);
@@ -783,7 +802,16 @@ mod tests {
     #[test]
     fn held_entry_dropped_when_a_fresh_read_has_its_name() {
         use crate::sysbat::{SysClass, SysDevice};
-        let dev = |id: &str, name: &str, percent| SysDevice { id: id.into(), name: name.into(), class: SysClass::Mouse, percent };
+        let dev = |id: &str, name: &str, percent| SysDevice {
+            id: id.into(),
+            name: name.into(),
+            class: SysClass::Mouse,
+            percent,
+            asleep: false,
+            charging: false,
+            inside: Vec::new(),
+            tag: String::new(),
+        };
         let fresh = [dev("system-A", "G502 LIGHTSPEED", 80)];
         let held = vec![dev("system-B01", "G502 LIGHTSPEED", 82), dev("system-B02", "G304", 40)];
         let kept = without_fresh(&fresh, held);

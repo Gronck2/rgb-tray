@@ -29,6 +29,7 @@ enum Item {
     OverlayKey,
     OverlayStyle,
     OverlaySystem,
+    BudsInCase,
     Reapply,
     Autostart,
     FollowDisplay,
@@ -49,13 +50,14 @@ enum Row {
     Version,
 }
 
-const ROWS: [Row; 19] = [
+const ROWS: [Row; 20] = [
     Row::Item(Item::Open),
     Row::Item(Item::Keys),
     Row::Item(Item::Overlay),
     Row::Item(Item::OverlayKey),
     Row::Item(Item::OverlayStyle),
     Row::Item(Item::OverlaySystem),
+    Row::Item(Item::BudsInCase),
     Row::Item(Item::Reapply),
     Row::Item(Item::Autostart),
     Row::Item(Item::FollowDisplay),
@@ -79,14 +81,19 @@ fn row_h(row: Row) -> f32 {
     }
 }
 
+/// The rows shown: "Earbuds in the case" only once Xiaomi buds were seen.
+fn rows() -> impl Iterator<Item = Row> {
+    ROWS.into_iter().filter(|&r| r != Row::Item(Item::BudsInCase) || crate::sysbat::has_buds())
+}
+
 fn height() -> f32 {
-    2.0 * PAD + ROWS.iter().map(|&r| row_h(r)).sum::<f32>()
+    2.0 * PAD + rows().map(row_h).sum::<f32>()
 }
 
 fn layout() -> Vec<(R, Row)> {
     let mut y = PAD;
-    ROWS.iter()
-        .map(|&row| {
+    rows()
+        .map(|row| {
             let r = R { x: PAD, y, w: W - 2.0 * PAD, h: row_h(row) };
             y += r.h;
             (r, row)
@@ -122,6 +129,8 @@ struct Menu {
     overlay_style: crate::config::OverlayStyle,
     /// Bluetooth devices Windows reports a level for are on the overlay.
     overlay_system: bool,
+    /// Xiaomi buds in their case are shown inside the case's row.
+    buds_in_case: bool,
 }
 
 thread_local! {
@@ -188,9 +197,9 @@ unsafe fn open() -> windows::core::Result<()> {
     let keyboard = crate::PRESENT.lock().unwrap().iter().find(|id| crate::devices::caps(id).per_key).cloned();
     // One lock of the config: a guard taken inside the struct literal below would live to the
     // end of the statement, and a second one there would wait for it forever.
-    let (follow_display, check_updates, overlay_key, overlay_style, overlay_system) = {
+    let (follow_display, check_updates, overlay_key, overlay_style, overlay_system, buds_in_case) = {
         let cfg = crate::config();
-        (cfg.follow_display, cfg.check_updates, cfg.overlay_hotkey.map(|h| h.label()), cfg.overlay_style, cfg.overlay_system)
+        (cfg.follow_display, cfg.check_updates, cfg.overlay_hotkey.map(|h| h.label()), cfg.overlay_style, cfg.overlay_system, cfg.overlay_buds_in_case)
     };
     let menu = Menu {
         hwnd,
@@ -209,6 +218,7 @@ unsafe fn open() -> windows::core::Result<()> {
         overlay_key,
         overlay_style,
         overlay_system,
+        buds_in_case,
     };
     MENU.with(|m| *m.borrow_mut() = Some(menu));
     ShowWindow(hwnd, SW_SHOW);
@@ -274,6 +284,7 @@ impl Menu {
                         Item::OverlayKey => ("\u{E765}", tr!("Клавиша индикатора…", "Overlay hotkey…")),
                         Item::OverlayStyle => ("\u{E8FD}", tr!("Вид индикатора", "Overlay style")),
                         Item::OverlaySystem => ("\u{E702}", tr!("Системные устройства", "System devices")),
+                        Item::BudsInCase => ("\u{EC12}", tr!("Наушники в кейсе", "Earbuds in the case")),
                         Item::Reapply => ("\u{E72C}", tr!("Применить заново", "Apply again")),
                         Item::Autostart => ("\u{E823}", tr!("Запускать с Windows", "Start with Windows")),
                         Item::FollowDisplay => ("\u{E708}", tr!("Гасить вместе с экраном", "Off with the display")),
@@ -293,6 +304,7 @@ impl Menu {
                         Item::FollowDisplay => Some(self.follow_display),
                         Item::CheckUpdates => Some(self.check_updates),
                         Item::OverlaySystem => Some(self.overlay_system),
+                        Item::BudsInCase => Some(self.buds_in_case),
                         _ => None,
                     };
                     // The overlay items show a value on the right: its hotkey, its style.
@@ -359,6 +371,7 @@ fn run(item: Item, keyboard: Option<String>) {
         Item::OverlayKey => crate::ui::open_overlay_hotkey_menu(),
         Item::OverlayStyle => crate::cycle_overlay_style(),
         Item::OverlaySystem => crate::toggle_overlay_system(),
+        Item::BudsInCase => crate::toggle_buds_in_case(),
         Item::Reapply => crate::reapply_all(),
         Item::Autostart => crate::set_autostart(!crate::autostart_enabled()),
         Item::FollowDisplay => crate::toggle_follow_display(),
@@ -462,6 +475,7 @@ pub fn snapshot(path: &str, dark: Option<bool>, scale: f32) -> windows::core::Re
             overlay_key: Some("Ctrl+Alt+B".into()),
             overlay_style: crate::config::OverlayStyle::Row,
             overlay_system: true,
+            buds_in_case: true,
         };
         m.draw(rt);
         Ok(())

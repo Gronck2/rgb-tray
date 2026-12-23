@@ -15,8 +15,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use serde::{Deserialize, Serialize};
+
 /// What a device looks like on the overlay.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SysClass {
     Headphones,
     Headset,
@@ -25,6 +28,10 @@ pub enum SysClass {
     Keyboard,
     Gamepad,
     Phone,
+    /// The charging case of earbuds (Xiaomi buds rows).
+    Case,
+    /// Also a class this version doesn't know (`batteries.toml` of a newer one).
+    #[serde(other)]
     Other,
 }
 
@@ -39,6 +46,7 @@ impl SysClass {
             "keyboard" => SysClass::Keyboard,
             "gamepad" => SysClass::Gamepad,
             "phone" => SysClass::Phone,
+            "case" => SysClass::Case,
             _ => SysClass::Other,
         }
     }
@@ -47,11 +55,111 @@ impl SysClass {
 /// A connected device with a battery level, as Windows reports it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SysDevice {
-    /// `system-<hash of the Bluetooth address>`: only the key of the alert state and the sort order, never saved.
+    /// `system-<hash of the Bluetooth address>` (Logitech: of the collection path): the key of the alert state, of the sort
+    /// order and of `batteries.toml`, never in the settings.
     pub id: String,
     pub name: String,
     pub class: SysClass,
     pub percent: u8,
+    /// Not answering for a while (asleep, off, out of range): the percent is the last known one.
+    pub asleep: bool,
+    /// Only Xiaomi buds say so; Windows and HID++ rows are never charging.
+    pub charging: bool,
+    /// The case of Xiaomi buds: the buds in it (label, last level), shown inside its row (`overlay_buds_in_case`).
+    pub inside: Vec<(String, u8)>,
+    /// A bud of Xiaomi buds: "L" or "R", shown by its icon in the compact styles (no name there); empty for the rest.
+    pub tag: String,
+}
+
+/// The last level read from a Logitech device (`logitech::other_batteries`), kept in `batteries.toml` over restarts.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct LastLevel {
+    pub id: String,
+    pub name: String,
+    pub class: SysClass,
+    pub percent: u8,
+    /// When it was read (Unix seconds).
+    pub read: u64,
+    /// It didn't answer the last time it was asked (logged once).
+    #[serde(skip)]
+    pub silent: bool,
+}
+
+/// How long a device that stopped answering is shown as awake: a mouse dozing in the middle of a session.
+const AWAKE_SECS: u64 = 10 * 60;
+/// How long the last level of a silent device is shown at all.
+const KEEP_SECS: u64 = 14 * 86_400;
+
+impl LastLevel {
+    /// The row of a device that doesn't answer at `now`; none when it was last read too long ago.
+    pub fn held(&self, now: u64) -> Option<SysDevice> {
+        // Read in the future: the clock was set back.
+        let age = now.checked_sub(self.read).unwrap_or(AWAKE_SECS);
+        (age < KEEP_SECS).then(|| SysDevice {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            class: self.class,
+            percent: self.percent.min(100),
+            asleep: age >= AWAKE_SECS,
+            charging: false,
+            inside: Vec::new(),
+            tag: String::new(),
+        })
+    }
+}
+
+/// `batteries.toml`.
+#[derive(Default, Serialize, Deserialize)]
+struct LevelsFile {
+    #[serde(default)]
+    devices: Vec<LastLevel>,
+    /// The last level of each Xiaomi buds case (`<id>-c`): the case only tells it through a bud lying in it, lid open.
+    #[serde(default)]
+    cases: Vec<LastLevel>,
+}
+
+/// The file's levels; one that can't be read counts as empty (the devices are read again anyway).
+fn parse_file(text: &str) -> LevelsFile {
+    toml::from_str::<LevelsFile>(text).unwrap_or_default()
+}
+
+/// What `batteries.toml` holds now (the devices, then the cases).
+static SAVED: Mutex<Vec<LastLevel>> = Mutex::new(Vec::new());
+/// How long the case stays on the overlay after its last level (the lid was shut).
+const CASE_LINGER_SECS: u64 = 60;
+/// The last known level of each Xiaomi buds case.
+static CASES: Mutex<Vec<LastLevel>> = Mutex::new(Vec::new());
+
+/// Levels are written when something to show changed, and their times at most hourly.
+fn worth_saving(saved: &[LastLevel], now: &[LastLevel]) -> bool {
+    let same = |s: &LastLevel, n: &LastLevel| (&s.id, &s.name, s.class, s.percent) == (&n.id, &n.name, n.class, n.percent) && n.read.abs_diff(s.read) < 3600;
+    saved.len() != now.len() || now.iter().any(|n| !saved.iter().any(|s| same(s, n)))
+}
+
+fn levels_path() -> std::path::PathBuf {
+    crate::config::Config::dir().join("batteries.toml")
+}
+
+/// At start, before the first read: the levels of the last run, so a device that is asleep now is listed too.
+pub fn load_levels() {
+    let file = std::fs::read_to_string(levels_path()).map(|t| parse_file(&t)).unwrap_or_default();
+    *SAVED.lock().unwrap() = file.devices.iter().chain(&file.cases).cloned().collect();
+    *CASES.lock().unwrap() = file.cases;
+    crate::devices::logitech::set_last_levels(file.devices);
+}
+
+fn save_levels() {
+    let (devices, cases) = (crate::devices::logitech::last_levels(), CASES.lock().unwrap().clone());
+    let now: Vec<LastLevel> = devices.iter().chain(&cases).cloned().collect();
+    let mut saved = SAVED.lock().unwrap();
+    if !worth_saving(&saved, &now) {
+        return;
+    }
+    if let Ok(text) = toml::to_string_pretty(&LevelsFile { devices, cases }) {
+        let _ = std::fs::create_dir_all(crate::config::Config::dir());
+        crate::config::write_atomically(&levels_path(), &text);
+        *saved = now;
+    }
 }
 
 /// The devices found by the last read.
@@ -89,6 +197,8 @@ pub fn glyph(class: SysClass) -> &'static str {
         SysClass::Keyboard => "\u{E765}",
         SysClass::Gamepad => "\u{E7FC}",
         SysClass::Phone => "\u{E8EA}",
+        // A capsule: the closest to an earbuds case the font has.
+        SysClass::Case => "\u{EC12}",
         SysClass::Other => "\u{E702}",
     }
 }
@@ -182,7 +292,22 @@ fn join(nodes: &[Node]) -> Vec<Joined> {
 
 /// Connected devices with a level: Windows keeps the old level of a disconnected one.
 fn devices(joined: Vec<Joined>) -> Vec<SysDevice> {
-    joined.into_iter().filter(|j| j.connected).filter_map(|j| Some(SysDevice { id: j.id, name: j.name, class: j.class, percent: j.percent? })).collect()
+    joined
+        .into_iter()
+        .filter(|j| j.connected)
+        .filter_map(|j| {
+            Some(SysDevice {
+                id: j.id,
+                name: j.name,
+                class: j.class,
+                percent: j.percent?,
+                asleep: false,
+                charging: false,
+                inside: Vec::new(),
+                tag: String::new(),
+            })
+        })
+        .collect()
 }
 
 /// The same product as one of the app's own devices: the names are equal, or one holds the other (4 characters or more).
@@ -220,19 +345,33 @@ pub fn listed() -> Vec<SysDevice> {
     visible(&SYSTEM.lock().unwrap(), on, &app_names)
 }
 
-/// `RGBTRAY_DEMO_SYSTEM=WH-1000XM6:headphones:72,Pad:gamepad:4`: made-up devices for snapshots.
+/// `RGBTRAY_DEMO_SYSTEM=WH-1000XM6:headphones:72,Pad:gamepad:4:z`: made-up devices for snapshots (`z` = asleep, `c` = charging; more fields: `label=percent` a bud inside a case,
+/// `#R` the tag of a bud).
 fn parse_demo(spec: &str) -> Vec<SysDevice> {
     spec.split(',')
         .filter_map(|item| {
             let mut p = item.trim().split(':');
             let (name, class, percent) = (p.next()?.trim(), p.next()?, p.next()?.trim().parse::<u8>().ok()?);
-            Some(SysDevice { id: id_for(name), name: name.to_string(), class: SysClass::parse(class), percent: percent.min(100) })
+            let flag = p.next();
+            let rest: Vec<&str> = p.collect();
+            Some(SysDevice {
+                id: id_for(name),
+                name: name.to_string(),
+                class: SysClass::parse(class),
+                percent: percent.min(100),
+                asleep: flag == Some("z"),
+                charging: flag == Some("c"),
+                inside: rest.iter().filter_map(|f| f.split_once('=')).filter_map(|(l, v)| Some((l.to_string(), v.trim().parse().ok()?))).collect(),
+                tag: rest.iter().find_map(|f| f.strip_prefix('#')).unwrap_or_default().to_string(),
+            })
         })
         .collect()
 }
 
 pub fn demo(spec: &str) {
-    *SYSTEM.lock().unwrap() = parse_demo(spec);
+    let v = parse_demo(spec);
+    SEEN_BUDS.fetch_or(v.iter().any(|d| d.class == SysClass::Case), Ordering::Relaxed);
+    *SYSTEM.lock().unwrap() = v;
 }
 
 // ---------------------------------------------------------------- reading the properties
@@ -370,9 +509,12 @@ fn refresh() -> bool {
             *last = errors;
         }
     }
-    let mut found = devices(join(&nodes));
+    let joined = join(&nodes);
+    let mut found = devices(joined.clone());
+    buds(&nodes, &joined, &mut found);
     // Wireless mice and headsets Windows has no level for: Logitech ones over HID++. That asks the devices, so only
     // while the user is active and wants system devices; else the last rows stay (or go, when the setting is off).
+    // Nothing read yet (the app started while the user is away): the levels of the last run.
     let on = crate::config().overlay_system;
     let mut hidpp = HIDPP.lock().unwrap();
     if !on {
@@ -380,7 +522,10 @@ fn refresh() -> bool {
     } else if crate::idle_seconds() <= crate::IDLE_SKIP {
         // Serialised with applies and polls: no two requests to a receiver at once.
         let _guard = crate::APPLY_LOCK.lock().unwrap();
-        *hidpp = crate::devices::logitech::other_batteries(crate::devices::logitech::SW_ID_OTHERS);
+        *hidpp = crate::devices::logitech::other_batteries(crate::devices::logitech::SW_ID_OTHERS, true);
+        save_levels();
+    } else if hidpp.is_empty() {
+        *hidpp = crate::devices::logitech::other_batteries(crate::devices::logitech::SW_ID_OTHERS, false);
     }
     found.extend(hidpp.iter().cloned());
     drop(hidpp);
@@ -388,6 +533,111 @@ fn refresh() -> bool {
     let changed = *cur != found;
     *cur = found;
     changed
+}
+/// The last rows of each pair of Xiaomi buds (id, rows): shown while the user is away and the buds are not asked.
+static BUDS: Mutex<Vec<(String, Vec<SysDevice>)>> = Mutex::new(Vec::new());
+/// Xiaomi buds were seen in this run: the panel shows the "Earbuds in the case" switch.
+static SEEN_BUDS: AtomicBool = AtomicBool::new(false);
+
+pub fn has_buds() -> bool {
+    SEEN_BUDS.load(Ordering::Relaxed)
+}
+
+/// Connected devices that offer Xiaomi's own service (`SPP_XM`, UUID FD2D): (id, name, address).
+fn xiaomi_buds(nodes: &[Node], joined: &[Joined]) -> Vec<(String, String, String)> {
+    joined
+        .iter()
+        .filter(|j| j.connected)
+        .filter_map(|j| {
+            let n = nodes.iter().find(|n| id_for(&n.instance) == j.id && n.instance.to_ascii_uppercase().contains("{0000FD2D-"))?;
+            Some((j.id.clone(), j.name.clone(), address_of(&n.instance)?))
+        })
+        .collect()
+}
+
+/// Rows for the left bud, the right bud and the case of `id`, from what the buds know now: a part out of reach (a bud
+/// in the shut case, the case shut or away) has no row, never a dimmed last level. A bud row is tagged L or R.
+/// `in_case`: a bud charging in the open case is shown inside the case's row instead of a row of its own.
+/// `last_case`: the case's level from a read within `CASE_LINGER_SECS`, shown (not dimmed) for a while after the lid
+/// was shut, since the case tells its level only through a bud lying in it with the lid open.
+fn bud_rows(id: &str, name: &str, l: crate::xiaomi::Levels, in_case: bool, last_case: Option<u8>) -> Vec<SysDevice> {
+    let row = |suffix: &str, label: &str, tag: &str, class, (percent, charging): crate::xiaomi::Level| SysDevice {
+        id: format!("{id}{suffix}"),
+        name: format!("{name} {label}"),
+        class,
+        percent,
+        asleep: false,
+        charging,
+        inside: Vec::new(),
+        tag: tag.to_string(),
+    };
+    let case = l.case.or(last_case.map(|p| (p, false))).map(|c| row("-c", tr!("кейс", "case"), "", SysClass::Case, c));
+    let mut out = Vec::new();
+    let mut inside = Vec::new();
+    for (suffix, label, level) in [("-l", tr!("Л", "L"), l.left), ("-r", tr!("П", "R"), l.right)] {
+        match level {
+            Some((p, true)) if in_case && case.is_some() => inside.push((label.to_string(), p)),
+            Some(b) => out.push(row(suffix, label, label, SysClass::Headphones, b)),
+            None => {}
+        }
+    }
+    out.extend(case.map(|c| SysDevice { inside, ..c }));
+    out
+}
+
+/// Puts the own levels of Xiaomi buds in place of the one Windows holds. That asks the buds (an RFCOMM connection,
+/// authentication, a device info read), so only while the user is active and wants system devices, as HID++.
+fn buds(nodes: &[Node], joined: &[Joined], found: &mut Vec<SysDevice>) {
+    static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+    let mut cache = BUDS.lock().unwrap();
+    let (on, in_case) = {
+        let cfg = crate::config();
+        (cfg.overlay_system, cfg.overlay_buds_in_case)
+    };
+    if !on {
+        cache.clear();
+        return;
+    }
+    let ask = crate::idle_seconds() <= crate::IDLE_SKIP;
+    let connected = xiaomi_buds(nodes, joined);
+    SEEN_BUDS.fetch_or(!connected.is_empty(), Ordering::Relaxed);
+    let mut next = Vec::new();
+    for (id, name, address) in &connected {
+        // Away: the last answer stands. A failed read: Windows' own row stays.
+        let mine = if ask {
+            let levels = crate::xiaomi::read(address);
+            let err = levels.as_ref().err().cloned().unwrap_or_default();
+            let mut last = LAST_ERROR.lock().unwrap();
+            if *last != err {
+                if !err.is_empty() {
+                    crate::log(&format!("xiaomi buds {id}: {err}"));
+                }
+                *last = err;
+            }
+            levels.ok().map(|l| {
+                let case_id = format!("{id}-c");
+                let mut cases = CASES.lock().unwrap();
+                if let Some((percent, _)) = l.case {
+                    cases.retain(|c| c.id != case_id);
+                    let name = format!("{name} {}", tr!("кейс", "case"));
+                    cases.push(LastLevel { id: case_id.clone(), name, class: SysClass::Case, percent, read: crate::config::now(), silent: false });
+                }
+                // Lid shut: the case stays about a minute (the user's choice), then goes.
+                let now = crate::config::now();
+                let last = cases.iter().find(|c| c.id == case_id && now.saturating_sub(c.read) < CASE_LINGER_SECS).map(|c| c.percent);
+                bud_rows(id, name, l, in_case, last)
+            })
+        } else {
+            cache.iter().find(|(i, _)| i == id).map(|(_, r)| r.clone())
+        };
+        // The buds answered: their rows replace Windows' one, even when none is left (all in the closed case).
+        if let Some(mine) = mine {
+            found.retain(|d| d.id != *id);
+            next.push((id.clone(), mine));
+        }
+    }
+    found.extend(next.iter().flat_map(|(_, r)| r.iter().cloned()));
+    *cache = next;
 }
 
 /// Reads on a worker thread (never the UI thread) and tells the main window when the list changed.
@@ -447,8 +697,13 @@ pub fn report() -> String {
     }
     // Feature lookups and battery reads over HID++, nothing that changes a device.
     out += "\nLogitech HID++ devices the app doesn't light:\n";
-    for d in crate::devices::logitech::other_batteries(crate::devices::logitech::SW_ID_REPORT) {
+    for d in crate::devices::logitech::other_batteries(crate::devices::logitech::SW_ID_REPORT, true) {
         out += &format!("  {}  {}  {:?}  listed at {}%\n", d.id, d.name, d.class, d.percent);
+    }
+    // Authentication and a device info read over SPP_XM, nothing that changes the buds.
+    out += "\nXiaomi buds (own levels over SPP_XM):\n";
+    for (id, name, address) in xiaomi_buds(&nodes, &join(&nodes)) {
+        out += &format!("  {id}  {name}  {address}  {:?}\n", crate::xiaomi::read(&address));
     }
     out
 }
@@ -465,7 +720,94 @@ mod tests {
     }
 
     fn sys(name: &str, percent: u8) -> SysDevice {
-        SysDevice { id: id_for(name), name: name.into(), class: SysClass::Other, percent }
+        SysDevice {
+            id: id_for(name),
+            name: name.into(),
+            class: SysClass::Other,
+            percent,
+            asleep: false,
+            charging: false,
+            inside: Vec::new(),
+            tag: String::new(),
+        }
+    }
+
+    fn last(id: &str, percent: u8, read: u64) -> LastLevel {
+        LastLevel { id: id.into(), name: format!("name-{id}"), class: SysClass::Mouse, percent, read, silent: false }
+    }
+
+    #[test]
+    fn buds_get_tagged_rows_and_a_silent_part_goes() {
+        use crate::xiaomi::Levels;
+        let view = |v: &[SysDevice]| v.iter().map(|d| (d.id.clone(), d.class, d.percent, d.charging, d.tag.is_empty(), d.inside.len())).collect::<Vec<_>>();
+        let all = Levels { left: Some((100, false)), right: Some((5, true)), case: Some((60, false)) };
+        assert_eq!(
+            view(&bud_rows("b", "Buds", all, false, None)),
+            [
+                ("b-l".into(), SysClass::Headphones, 100, false, false, 0),
+                ("b-r".into(), SysClass::Headphones, 5, true, false, 0),
+                ("b-c".into(), SysClass::Case, 60, false, true, 0)
+            ]
+        );
+        // Grouped: the bud charging in the open case is inside its row.
+        assert_eq!(
+            view(&bud_rows("b", "Buds", all, true, None)),
+            [("b-l".into(), SysClass::Headphones, 100, false, false, 0), ("b-c".into(), SysClass::Case, 60, false, true, 1)]
+        );
+        assert_eq!(bud_rows("b", "Buds", all, true, None)[1].inside[0].1, 5);
+        // Lid shut: the right bud and the case are silent and gone, never dimmed; only the left one is left, tagged.
+        let shut = bud_rows("b", "Buds", Levels { left: Some((99, false)), right: None, case: None }, true, None);
+        assert_eq!(view(&shut), [("b-l".into(), SysClass::Headphones, 99, false, false, 0)]);
+        assert!(!shut[0].asleep);
+        // A charging bud with no level of the case keeps a row of its own.
+        assert_eq!(bud_rows("b", "Buds", Levels { left: Some((50, true)), right: None, case: None }, true, None).len(), 1);
+        assert!(bud_rows("b", "Buds", Levels::default(), true, None).is_empty());
+        // Both buds in the ears: the case shows its last known level, not dimmed; a live one wins.
+        let ears = bud_rows("b", "Buds", Levels { left: Some((100, false)), right: Some((75, false)), case: None }, true, Some(65));
+        assert_eq!(view(&ears)[2], ("b-c".into(), SysClass::Case, 65, false, true, 0));
+        assert!(!ears[2].asleep);
+        assert_eq!(bud_rows("b", "Buds", all, false, Some(10))[2].percent, 60);
+    }
+
+    #[test]
+    fn case_levels_round_trip_and_an_old_file_reads() {
+        let file = LevelsFile { devices: vec![last("a", 57, 100)], cases: vec![LastLevel { class: SysClass::Case, ..last("b-c", 65, 200) }] };
+        let back = parse_file(&toml::to_string_pretty(&file).unwrap());
+        assert_eq!((back.devices, back.cases), (file.devices, file.cases));
+        assert!(parse_file("[[devices]]\nid = \"a\"\nname = \"x\"\nclass = \"mouse\"\npercent = 5\nread = 1\n").cases.is_empty());
+    }
+    #[test]
+    fn a_silent_device_is_held_then_asleep_then_gone() {
+        let l = last("a", 57, 1_000_000);
+        let at = |age: u64| l.held(1_000_000 + age);
+        assert!(at(0).is_some_and(|d| !d.asleep && d.percent == 57 && d.id == "a"));
+        assert!(at(AWAKE_SECS - 1).is_some_and(|d| !d.asleep));
+        assert!(at(AWAKE_SECS).is_some_and(|d| d.asleep && d.percent == 57));
+        assert!(at(KEEP_SECS - 1).is_some_and(|d| d.asleep));
+        assert!(at(KEEP_SECS).is_none());
+        // The clock was set back: still shown, as asleep.
+        assert!(l.held(5).is_some_and(|d| d.asleep));
+    }
+
+    #[test]
+    fn levels_file_round_trip_and_garbled() {
+        let v = vec![last("a", 57, 100), LastLevel { class: SysClass::Headset, ..last("b", 8, 200) }];
+        let text = toml::to_string_pretty(&LevelsFile { devices: v.clone(), cases: Vec::new() }).unwrap();
+        assert_eq!(parse_file(&text).devices, v);
+        assert!(parse_file("").devices.is_empty() && parse_file("devices = 7").devices.is_empty() && parse_file("\u{0}").devices.is_empty());
+        // A class of a newer version.
+        assert_eq!(parse_file(&text.replace("\"headset\"", "\"pen\"")).devices[1].class, SysClass::Other);
+    }
+
+    #[test]
+    fn levels_are_saved_on_a_change_or_hourly() {
+        let saved = [last("a", 57, 10_000)];
+        assert!(!worth_saving(&saved, &saved));
+        assert!(!worth_saving(&saved, &[LastLevel { silent: true, ..last("a", 57, 13_599) }]));
+        assert!(worth_saving(&saved, &[last("a", 57, 13_600)]));
+        assert!(worth_saving(&saved, &[last("a", 56, 10_001)]));
+        assert!(worth_saving(&saved, &[]) && worth_saving(&[], &saved));
+        assert!(worth_saving(&saved, &[last("b", 57, 10_000)]));
     }
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -499,7 +841,7 @@ mod tests {
     #[test]
     fn every_class_has_a_private_use_glyph() {
         use SysClass::*;
-        for c in [Headphones, Headset, Speaker, Mouse, Keyboard, Gamepad, Phone, Other] {
+        for c in [Headphones, Headset, Speaker, Mouse, Keyboard, Gamepad, Phone, Case, Other] {
             let g = glyph(c);
             assert_eq!(g.chars().count(), 1);
             assert!(('\u{E000}'..='\u{F8FF}').contains(&g.chars().next().unwrap()), "{c:?}");
@@ -541,7 +883,19 @@ mod tests {
         assert_eq!(j[0], Joined { id: id_for(XM6_DEVICE), name: "WH-1000XM6".into(), class: SysClass::Headphones, connected: true, percent: Some(94) });
         let list = devices(j);
         // The pad keeps its stale level in Windows but is not connected: hidden.
-        assert_eq!(list, [SysDevice { id: id_for(XM6_DEVICE), name: "WH-1000XM6".into(), class: SysClass::Headphones, percent: 94 }]);
+        assert_eq!(
+            list,
+            [SysDevice {
+                id: id_for(XM6_DEVICE),
+                name: "WH-1000XM6".into(),
+                class: SysClass::Headphones,
+                percent: 94,
+                asleep: false,
+                charging: false,
+                inside: Vec::new(),
+                tag: String::new()
+            }]
+        );
     }
 
     #[test]
