@@ -108,6 +108,8 @@ enum Hit {
     Slider,
     /// The speed slider of breathing and spectrum.
     Speed,
+    /// "Earbuds in the case", above "Start with Windows" once Xiaomi buds were seen.
+    BudsInCase,
     Autostart,
     Reapply,
     Exit,
@@ -301,11 +303,13 @@ fn last_seen_label(last_seen: u64) -> String {
 struct Layout {
     rows: Vec<(R, Row)>,
     chips: Vec<(R, Hit, String)>,
+    /// Xiaomi buds were seen: the footer has the "Earbuds in the case" switch.
+    buds: bool,
 }
 
 impl Layout {
     fn new() -> Layout {
-        Layout { rows: rows(), chips: preset_chips() }
+        Layout { rows: rows(), chips: preset_chips(), buds: crate::sysbat::has_buds() }
     }
 
     /// Top of the section under the device list.
@@ -323,8 +327,13 @@ impl Layout {
         PRESET_Y + PRESET_STEP * self.preset_rows() as f32 + 6.0
     }
 
-    fn footer_y(&self) -> f32 {
+    /// The "Earbuds in the case" switch, above the footer's own row.
+    fn buds_y(&self) -> f32 {
         self.divider_y() + 10.0
+    }
+
+    fn footer_y(&self) -> f32 {
+        self.buds_y() + if self.buds { 36.0 } else { 0.0 }
     }
 
     fn panel_h(&self) -> f32 {
@@ -545,6 +554,9 @@ fn lower_layout(l: &Layout) -> Vec<(R, Hit)> {
     v.push((slider_rect(), Hit::Slider));
     if speed_shown() {
         v.push((speed_rect(), Hit::Speed));
+    }
+    if l.buds {
+        v.push((R { x: PAD - 4.0, y: l.buds_y(), w: 250.0, h: 36.0 }, Hit::BudsInCase));
     }
     v.push((R { x: PAD - 4.0, y: l.footer_y(), w: 250.0, h: 36.0 }, Hit::Autostart));
     v.push((R { x: W - PAD - 92.0, y: l.footer_y(), w: 92.0, h: 36.0 }, Hit::Exit));
@@ -1747,16 +1759,23 @@ impl Flyout {
         // Footer.
         let footer_y = v.layout.footer_y();
         self.fill(rt, R { x: 0.0, y: v.layout.divider_y(), w: W, h: 1.0 }, 0.0, t.stroke);
-        let sw = R { x: PAD, y: footer_y + 8.0, w: 40.0, h: 20.0 };
-        if self.autostart {
-            self.fill(rt, sw, 10.0, t.accent);
-            self.circle(rt, sw.x + sw.w - 10.0, sw.cy(), if hover(Hit::Autostart) { 7.0 } else { 6.0 }, t.on_accent);
-        } else {
-            self.fill(rt, sw, 10.0, if hover(Hit::Autostart) { t.card_hover } else { t.card });
-            self.stroke(rt, sw, 10.0, t.text2, 1.0);
-            self.circle(rt, sw.x + 10.0, sw.cy(), if hover(Hit::Autostart) { 6.0 } else { 5.0 }, t.text2);
+        let switch = |y: f32, on: bool, hit: Hit, label: &str| {
+            let sw = R { x: PAD, y: y + 8.0, w: 40.0, h: 20.0 };
+            if on {
+                self.fill(rt, sw, 10.0, t.accent);
+                self.circle(rt, sw.x + sw.w - 10.0, sw.cy(), if hover(hit) { 7.0 } else { 6.0 }, t.on_accent);
+            } else {
+                self.fill(rt, sw, 10.0, if hover(hit) { t.card_hover } else { t.card });
+                self.stroke(rt, sw, 10.0, t.text2, 1.0);
+                self.circle(rt, sw.x + 10.0, sw.cy(), if hover(hit) { 6.0 } else { 5.0 }, t.text2);
+            }
+            self.text(rt, label, &f.sub, R { x: sw.x + 50.0, y, w: 200.0, h: 36.0 }, t.text);
+        };
+        if v.layout.buds {
+            let on = crate::config().overlay_buds_in_case;
+            switch(v.layout.buds_y(), on, Hit::BudsInCase, tr!("Наушники в кейсе", "Earbuds in the case"));
         }
-        self.text(rt, tr!("Запускать вместе с Windows", "Start with Windows"), &f.sub, R { x: sw.x + 50.0, y: footer_y, w: 200.0, h: 36.0 }, t.text);
+        switch(footer_y, self.autostart, Hit::Autostart, tr!("Запускать вместе с Windows", "Start with Windows"));
         let exit = R { x: W - PAD - 92.0, y: footer_y, w: 92.0, h: 36.0 };
         if hover(Hit::Exit) {
             self.fill(rt, exit, 4.0, t.card_hover);
@@ -2510,6 +2529,10 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
             }
         }
         Hit::Effect(i) => crate::set_effect(&target_ids(), Effect::ALL[i]),
+        Hit::BudsInCase => {
+            crate::toggle_buds_in_case();
+            invalidate();
+        }
         Hit::Autostart => {
             let on = !crate::autostart_enabled();
             crate::set_autostart(on);

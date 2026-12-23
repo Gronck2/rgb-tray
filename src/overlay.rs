@@ -41,6 +41,10 @@ const C_ICON_W: f32 = 20.0;
 const C_PCT_W: f32 = 36.0;
 const C_MARK_W: f32 = 14.0;
 const C_CELL_W: f32 = C_ICON_W + C_PCT_W + C_MARK_W + 4.0;
+/// Room for one bud in a case cell ("R 100%").
+const C_SUB_W: f32 = 54.0;
+/// Room for the L/R tag of a bud, after its icon.
+const C_TAG_W: f32 = 14.0;
 /// Space between the cells of the row style.
 const C_GAP: f32 = 12.0;
 /// Width of the compact plate with its one empty-state line.
@@ -80,6 +84,10 @@ struct Row {
     level: Level,
     /// No link: the percent is the last known one.
     asleep: bool,
+    /// The case of Xiaomi buds: the buds in it ("R 10%"), after its own percent.
+    inside: Vec<String>,
+    /// A bud: "L" or "R" after its icon in the compact styles.
+    tag: String,
 }
 
 fn level(b: Battery) -> Level {
@@ -103,20 +111,56 @@ fn rows(ids: &[String], status: &[(String, Battery)], no_link: &[String], name: 
         .iter()
         .filter_map(|id| {
             let b = status.iter().find(|(s, _)| s == id)?.1;
-            Some(Row { name: name(id), icon: kind_of(id).icon, percent: b.percent, charging: b.charging, level: level(b), asleep: no_link.contains(id) })
+            Some(Row {
+                name: name(id),
+                icon: kind_of(id).icon,
+                percent: b.percent,
+                charging: b.charging,
+                level: level(b),
+                asleep: no_link.contains(id),
+                inside: Vec::new(),
+                tag: String::new(),
+            })
         })
         .collect();
     let room = MAX_ROWS.saturating_sub(rows.len());
-    // Windows gives no charging state for these, and a disconnected device is not listed, so none is asleep.
+    // A disconnected Bluetooth device is not listed, a silent Logitech one is asleep.
     rows.extend(system.iter().take(room).map(|d| Row {
         name: d.name.clone(),
         icon: sysbat::glyph(d.class),
         percent: d.percent,
-        charging: false,
-        level: level(Battery { percent: d.percent, charging: false }),
-        asleep: false,
+        charging: d.charging,
+        level: level(Battery { percent: d.percent, charging: d.charging }),
+        asleep: d.asleep,
+        inside: d.inside.iter().map(|(label, p)| format!("{label} {p}%")).collect(),
+        tag: d.tag.clone(),
     }));
     rows
+}
+
+/// Width of a compact cell: a case with buds in it is wider by their levels.
+fn cell_w(row: &Row) -> f32 {
+    C_CELL_W + tag_w(row) + row.inside.len() as f32 * C_SUB_W
+}
+
+/// Room for the L/R tag of a bud.
+fn tag_w(row: &Row) -> f32 {
+    if row.tag.is_empty() {
+        0.0
+    } else {
+        C_TAG_W
+    }
+}
+
+/// `size` for these rows: the compact styles grow by the buds shown in a case.
+fn plate_size(style: OverlayStyle, rows: &[Row]) -> (f32, f32) {
+    let (w, h) = size(style, rows.len());
+    let extra = rows.iter().map(|r| cell_w(r) - C_CELL_W);
+    match style {
+        OverlayStyle::Full => (w, h),
+        OverlayStyle::Row => (w + extra.sum::<f32>(), h),
+        OverlayStyle::Column => (w + extra.fold(0.0, f32::max), h),
+    }
 }
 
 /// Window size in DIPs of `style` for `n` devices; no devices still show one line saying so.
@@ -386,7 +430,7 @@ pub fn refresh() {
     unsafe {
         let moved = OVERLAY.with(|c| {
             c.borrow_mut().as_mut().map(|o| {
-                let resized = size(o.style, o.rows.len()) != size(style, rows.len());
+                let resized = plate_size(o.style, &o.rows) != plate_size(style, &rows);
                 o.rows = rows;
                 o.style = style;
                 let t = theme();
@@ -399,7 +443,7 @@ pub fn refresh() {
                     o.surface = None;
                     o.brush = None;
                 }
-                (o.hwnd, resized, o.scale, o.pos, size(style, o.rows.len()))
+                (o.hwnd, resized, o.scale, o.pos, plate_size(style, &o.rows))
             })
         });
         if let Some((hwnd, resized, scale, pos, dip)) = moved {
@@ -530,7 +574,7 @@ unsafe fn save_position(hwnd: HWND) {
                 o.surface = None;
                 o.brush = None;
             }
-            rescaled.then(|| (scale, size(o.style, o.rows.len())))
+            rescaled.then(|| (scale, plate_size(o.style, &o.rows)))
         })
     });
     if let Some((scale, dip)) = rescaled {
@@ -553,7 +597,7 @@ unsafe fn reset_position(hwnd: HWND) {
                 o.surface = None;
                 o.brush = None;
             }
-            let dip = size(o.style, o.rows.len());
+            let dip = plate_size(o.style, &o.rows);
             o.pos = default_pos(rc(mi.rcWork), margin, (dip.0 * scale).round() as i32);
             (o.pos, dip)
         })
@@ -585,7 +629,7 @@ unsafe fn open() -> windows::core::Result<()> {
     let scale = dpi as f32 / 96.0;
     let rows = current_rows();
     let style = crate::config().overlay_style;
-    let dip = size(style, rows.len());
+    let dip = plate_size(style, &rows);
     let (w, h) = ((dip.0 * scale).round() as i32, (dip.1 * scale).round() as i32);
     let pos = match saved_pos {
         Some(p) => left_anchored(p, w),
@@ -691,7 +735,7 @@ impl Overlay {
     /// Draws the plate on its surface (made when missing) and puts it on screen.
     fn paint(&mut self) -> windows::core::Result<()> {
         unsafe {
-            let (w, h) = size(self.style, self.rows.len());
+            let (w, h) = plate_size(self.style, &self.rows);
             let (pw, ph) = ((w * self.scale).round() as i32, (h * self.scale).round() as i32);
             if self.surface.as_ref().is_some_and(|s| (s.w, s.h) != (pw, ph)) {
                 self.surface = None;
@@ -728,7 +772,7 @@ impl Overlay {
 
     unsafe fn draw(&self, rt: &ID2D1RenderTarget) {
         let t = &self.theme;
-        let (w, h) = size(self.style, self.rows.len());
+        let (w, h) = plate_size(self.style, &self.rows);
         if self.movable {
             // The plate can be dragged now: a faint backdrop so that all of it takes the mouse, and the accent border.
             self.fill(rt, R { x: 0.0, y: 0.0, w, h }, 0.0, D2D1_COLOR_F { a: GRAB_ALPHA, ..t.bg });
@@ -740,10 +784,14 @@ impl Overlay {
             self.glow(rt, line, &self.fmt.name, R { x: pad, y: VPAD, w: w - 2.0 * pad, h: line_h }, t.text2);
             return;
         }
+        let mut x = C_PAD;
         for (i, row) in self.rows.iter().enumerate() {
             match self.style {
                 OverlayStyle::Full => self.full_row(rt, row, VPAD + i as f32 * ROW_H),
-                OverlayStyle::Row => self.cell(rt, row, C_PAD + i as f32 * (C_CELL_W + C_GAP), VPAD),
+                OverlayStyle::Row => {
+                    self.cell(rt, row, x, VPAD);
+                    x += cell_w(row) + C_GAP;
+                }
                 OverlayStyle::Column => self.cell(rt, row, C_PAD, VPAD + i as f32 * C_ROW_H),
             }
         }
@@ -774,7 +822,10 @@ impl Overlay {
         self.glow(rt, row.icon, &self.fmt.glyph, R { x: PAD, y: y + 2.0, w: ICON_W - 6.0, h: 29.0 }, dim(self.value_color(row)));
         let left = PAD + ICON_W;
         let name_w = W - PAD - left - RIGHT_W - 8.0;
-        self.glow(rt, &fit(&row.name, &self.fmt.name, name_w), &self.fmt.name, R { x: left, y: y + 2.0, w: name_w, h: 20.0 }, dim(t.text));
+        // The buds in a case stay whole; only the name is cut.
+        let inside: String = row.inside.iter().map(|s| format!(" · {s}")).collect();
+        let name = fit(&row.name, &self.fmt.name, name_w - text_width(&inside, &self.fmt.name)) + &inside;
+        self.glow(rt, &name, &self.fmt.name, R { x: left, y: y + 2.0, w: name_w, h: 20.0 }, dim(t.text));
 
         let right = R { x: W - PAD - RIGHT_W, y: y + 2.0, w: RIGHT_W, h: 20.0 };
         let percent = if row.asleep { format!("{} · {}%", tr!("спит", "asleep"), row.percent) } else { format!("{}%", row.percent) };
@@ -799,6 +850,11 @@ impl Overlay {
         let dim = |c| Self::dim(row, c);
         let color = dim(self.value_color(row));
         self.glow(rt, row.icon, &self.fmt.glyph, R { x, y, w: C_ICON_W, h: C_ROW_H }, color);
+        if !row.tag.is_empty() {
+            self.glow(rt, &row.tag, &self.fmt.name, R { x: x + C_ICON_W + 2.0, y, w: C_TAG_W, h: C_ROW_H }, color);
+        }
+        // Everything after the icon moves right by the tag.
+        let x = x + tag_w(row);
         self.glow(rt, &format!("{}%", row.percent), &self.fmt.percent, R { x: x + C_ICON_W, y, w: C_PCT_W, h: C_ROW_H }, color);
         if row.charging && !row.asleep {
             self.glow(
@@ -809,6 +865,11 @@ impl Overlay {
                 dim(level_color(row.level, &self.theme)),
             );
         }
+        // The buds in a case, after its percent and charging mark.
+        for (k, sub) in row.inside.iter().enumerate() {
+            let r = R { x: x + C_CELL_W + k as f32 * C_SUB_W, y, w: C_SUB_W, h: C_ROW_H };
+            self.glow(rt, sub, &self.fmt.name, r, dim(self.theme.text2));
+        }
     }
 }
 
@@ -818,7 +879,7 @@ impl Overlay {
 pub fn snapshot(path: &str, dark: Option<bool>, scale: f32) -> windows::core::Result<()> {
     let rows = current_rows();
     let style = std::env::var("RGBTRAY_DEMO_OVERLAY_STYLE").ok().and_then(|s| OverlayStyle::parse(&s)).unwrap_or(crate::config().overlay_style);
-    let (w, h) = size(style, rows.len());
+    let (w, h) = plate_size(style, &rows);
     crate::ui::render_png(path, w, h, scale, |rt, d2d| unsafe {
         let theme = crate::ui::theme_for(dark);
         let o = Overlay {
@@ -964,7 +1025,13 @@ mod tests {
     }
 
     fn sys(name: &str, class: SysClass, percent: u8) -> SysDevice {
-        SysDevice { id: format!("system-{name}"), name: name.into(), class, percent }
+        SysDevice { id: format!("system-{name}"), name: name.into(), class, percent, asleep: false, charging: false, inside: Vec::new(), tag: String::new() }
+    }
+
+    #[test]
+    fn a_silent_system_device_is_dimmed_and_keeps_its_level() {
+        let r = run_with_system(&[], &[], &[], &[SysDevice { asleep: true, ..sys("Mouse", SysClass::Mouse, 57) }, sys("Headset", SysClass::Headset, 80)]);
+        assert!(r[0].asleep && r[0].percent == 57 && !r[1].asleep);
     }
 
     #[test]
